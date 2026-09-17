@@ -1,0 +1,90 @@
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 : base de donnees (adapter sortant postgres.BookingRepository)
+  # ---------------------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "5435:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # bookingd : sert l'API REST (adapter entrant HTTP) ET applique migrations +
+  # seed de demo au demarrage (pas d'entrypoint.sh necessaire).
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: docker/bookingd/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_URL: "postgres://app:secret@db:5432/app?sslmode=disable"
+      MAILER_ADDR: "mailpit:1025"
+      BOOKING_BOOTSTRAP_DB: "true"
+    ports:
+      - "8091:8080"
+
+  # ---------------------------------------------------------------------------
+  # Scheduler : declenche `booking:expire-pending` (adapter entrant CLI), le
+  # meme binaire que "app" mais invoque en mode commande.
+  # ---------------------------------------------------------------------------
+  scheduler:
+    build:
+      context: .
+      dockerfile: docker/bookingd/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_URL: "postgres://app:secret@db:5432/app?sslmode=disable"
+      MAILER_ADDR: "mailpit:1025"
+      # Seul "app" seede les donnees de demo, pour eviter une course entre
+      # les deux conteneurs au demarrage.
+      BOOKING_BOOTSTRAP_DB: "false"
+    # Pas de shell dans l'image "scratch" : la boucle est geree nativement par
+    # la commande CLI elle-meme (voir --every dans ui/cli/expire.go), pas par
+    # un `while true; do ...; sleep` externe.
+    command: ["booking:expire-pending", "--every=5m"]
+
+  # ---------------------------------------------------------------------------
+  # Mailpit : visualise les notifications email (adapter sortant notify.SMTP)
+  #   Interface web : http://localhost:8028 · SMTP : 1028
+  # ---------------------------------------------------------------------------
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1028:1025"
+      - "8028:8025"
+
+  # ---------------------------------------------------------------------------
+  # Frontend : LA MEME SPA React que les versions Laravel/Symfony/Quarkus
+  # (contrat API identique, en snake_case cote JSON).
+  # ---------------------------------------------------------------------------
+  frontend:
+    image: node:22-alpine
+    working_dir: /app
+    depends_on:
+      - app
+    environment:
+      VITE_API_URL: http://localhost:8091/api
+    ports:
+      - "5176:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    command: sh -c "npm install && npm run dev -- --host"
+
+volumes:
+  db-data:
